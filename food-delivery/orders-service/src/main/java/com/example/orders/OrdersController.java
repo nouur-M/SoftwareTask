@@ -5,16 +5,69 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Service;
 
-import java.util.List;
 import java.util.ArrayList;
+import java.util.List;
 
+// Dependency abstraction
+interface RestaurantClient {
+    Double getPrice(String item);
+}
+
+// Restaurant communication implementation
+@Service
+class RestaurantClientImpl implements RestaurantClient {
+
+    private final RestTemplate restTemplate = new RestTemplate();
+
+    @Override
+    public Double getPrice(String item) {
+        String url = "http://localhost:8081/menu/price?item=" + item;
+        return restTemplate.getForObject(url, Double.class);
+    }
+}
+
+// Order service abstraction
+interface OrderManager {
+    String createOrder(String customer, String item);
+}
+
+// Order business logic
+@Service
+class OrderManagerImpl implements OrderManager {
+
+    private final RestaurantClient restaurantClient;
+    private final List<String> orders = new ArrayList<>();
+
+    public OrderManagerImpl(RestaurantClient restaurantClient) {
+        this.restaurantClient = restaurantClient;
+    }
+
+    @Override
+    public String createOrder(String customer, String item) {
+        Double price = restaurantClient.getPrice(item);
+
+        if (price == null) {
+            throw new IllegalArgumentException("Item not on the menu");
+        }
+
+        orders.add(customer + ":" + item);
+
+        return "Order for " + item + " costs " + price + " EGP";
+    }
+}
+
+// Controller: handles HTTP requests only
 @RestController
 @RequestMapping("/orders")
 public class OrdersController {
 
-    private final RestTemplate restTemplate = new RestTemplate();
-    private final List<String> orders = new ArrayList<>();
+    private final OrderManager orderManager;
+
+    public OrdersController(OrderManager orderManager) {
+        this.orderManager = orderManager;
+    }
 
     @PostMapping
     public ResponseEntity<String> createOrder(
@@ -22,19 +75,11 @@ public class OrdersController {
             @RequestParam String item) {
 
         try {
-            String url = "http://localhost:8081/menu/price?item=" + item;
-
-            Double price = restTemplate.getForObject(url, Double.class);
-
-            if (price == null) {
-                return ResponseEntity.badRequest()
-                        .body("Error: item not on the menu");
-            }
-
-            orders.add(customer + ":" + item);
-
             return ResponseEntity.ok(
-                    "Order for " + item + " costs " + price + " EGP");
+                    orderManager.createOrder(customer, item));
+
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(e.getMessage());
 
         } catch (Exception e) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
