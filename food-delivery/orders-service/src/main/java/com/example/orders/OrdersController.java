@@ -1,89 +1,117 @@
-
 package com.example.orders;
 
-import org.springframework.web.bind.annotation.*;
-import org.springframework.web.client.RestTemplate;
-import org.springframework.http.ResponseEntity;
-import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Component;
+import org.springframework.stereotype.Repository;
 import org.springframework.stereotype.Service;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.client.RestClient;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
-// Dependency abstraction
-interface RestaurantClient {
-    Double getPrice(String item);
+// I & D: Focused interface for fetching item prices from the Restaurant service
+interface MenuPriceClient {
+    Optional<Double> getPrice(String item);
 }
 
-// Restaurant communication implementation
-@Service
-class RestaurantClientImpl implements RestaurantClient {
+// S, L & O: Calls restaurant-service over HTTP and caches rarely changing prices
+// for 30x Friday evening spikes; can be swapped with a test double without changing OrderService
+@Component
+class HttpMenuPriceClient implements MenuPriceClient {
+    private final RestClient restaurantRestClient;
+    private final Map<String, Double> priceCache = new ConcurrentHashMap<>();
 
-    private final RestTemplate restTemplate = new RestTemplate();
-
-    @Override
-    public Double getPrice(String item) {
-        String url = "http://localhost:8081/menu/price?item=" + item;
-        return restTemplate.getForObject(url, Double.class);
-    }
-}
-
-// Order service abstraction
-interface OrderManager {
-    String createOrder(String customer, String item);
-}
-
-// Order business logic
-@Service
-class OrderManagerImpl implements OrderManager {
-
-    private final RestaurantClient restaurantClient;
-    private final List<String> orders = new ArrayList<>();
-
-    public OrderManagerImpl(RestaurantClient restaurantClient) {
-        this.restaurantClient = restaurantClient;
+    HttpMenuPriceClient(RestClient restaurantRestClient) {
+        this.restaurantRestClient = restaurantRestClient;
     }
 
     @Override
-    public String createOrder(String customer, String item) {
-        Double price = restaurantClient.getPrice(item);
+    public Optional<Double> getPrice(String item) {
+        try {
+            Double price = restaurantRestClient.get()
+                    .uri(uriBuilder -> uriBuilder
+                            .path("/menu/price")
+                            .queryParam("item", item)
+                            .build())
+                    .retrieve()
+                    .body(Double.class);
 
-        if (price == null) {
-            throw new IllegalArgumentException("Item not on the menu");
+            if (price != null) {
+                priceCache.put(item, price);
+                return Optional.of(price);
+            }
+            return Optional.empty();
+        } catch (Exception ex) {
+            // Fallback to cached price if restaurant-service is momentarily busy/unreachable
+            return Optional.ofNullable(priceCache.get(item));
         }
+    }
+}
 
+// D & O: Abstraction for order storage so storage can evolve independently
+interface OrderRepository {
+    void save(String customer, String item);
+    List<String> findAll();
+}
+
+// S: Solely responsible for storing orders owned by Orders service
+@Repository
+class InMemoryOrderRepository implements OrderRepository {
+    private final List<String> orders = Collections.synchronizedList(new ArrayList<>());
+
+    @Override
+    public void save(String customer, String item) {
         orders.add(customer + ":" + item);
+    }
 
+    @Override
+    public List<String> findAll() {
+        return List.copyOf(orders);
+    }
+}
+
+// S & D: Handles order placement logic; depends on abstractions, not concrete HTTP/storage classes
+@Service
+class OrderService {
+    private final MenuPriceClient menuPriceClient;
+    private final OrderRepository orderRepository;
+
+    OrderService(MenuPriceClient menuPriceClient, OrderRepository orderRepository) {
+        this.menuPriceClient = menuPriceClient;
+        this.orderRepository = orderRepository;
+    }
+
+    public String placeOrder(String customer, String item) {
+        Optional<Double> priceOpt = menuPriceClient.getPrice(item);
+        if (priceOpt.isEmpty()) {
+            return "Error: not on the menu";
+        }
+        double price = priceOpt.get();
+        orderRepository.save(customer, item);
         return "Order for " + item + " costs " + price + " EGP";
     }
+
+    public List<String> getOrders() {
+        return orderRepository.findAll();
+    }
 }
 
-// Controller: handles HTTP requests only
+// S: Thin HTTP endpoint mapping requests to OrderService
 @RestController
-@RequestMapping("/orders")
 public class OrdersController {
+    private final OrderService orderService;
 
-    private final OrderManager orderManager;
-
-    public OrdersController(OrderManager orderManager) {
-        this.orderManager = orderManager;
+    public OrdersController(OrderService orderService) {
+        this.orderService = orderService;
     }
 
-    @PostMapping
-    public ResponseEntity<String> createOrder(
-            @RequestParam String customer,
-            @RequestParam String item) {
+    @PostMapping("/orders")
+    public String order(@RequestParam String customer, @RequestParam String item) {
+        return orderService.placeOrder(customer, item);
+    }
 
-        try {
-            return ResponseEntity.ok(
-                    orderManager.createOrder(customer, item));
-
-        } catch (IllegalArgumentException e) {
-            return ResponseEntity.badRequest().body(e.getMessage());
-
-        } catch (Exception e) {
-            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
-                    .body("Restaurant service unavailable");
-        }
+    @GetMapping("/orders")
+    public List<String> orders() {
+        return orderService.getOrders();
     }
 }
